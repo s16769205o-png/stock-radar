@@ -50,9 +50,15 @@ def observation_from_frame(frame, asof=None):
     day, level = items[-1]
     previous = items[-2][1] if len(items) >= 2 else None
     change = round(level - previous, 2) if previous is not None else None
+    # Percentage must use the PREVIOUS trading close as the denominator.
+    # Use unrounded source closes to avoid rounding drift in the display.
+    change_percent = (
+        round((level / previous - 1) * 100, 2)
+        if previous is not None and previous > 0 else None
+    )
     return {
         "date": day.isoformat(), "value": round(level, 2),
-        "change_points": change,
+        "change_points": change, "change_percent": change_percent,
         "age_days": (limit - day).days,
     }
 
@@ -80,6 +86,10 @@ def render_vix_card(observation):
             change = float(change) if change is not None else None
             if change is not None and not isfinite(change):
                 change = None
+            percent = observation.get("change_percent")
+            percent = float(percent) if percent is not None else None
+            if percent is not None and not isfinite(percent):
+                percent = None
             valid = level is not None and age >= 0 and day.year >= 2000
         except (ValueError, TypeError):
             valid = False
@@ -94,10 +104,12 @@ def render_vix_card(observation):
         stamp = "美國市場日期：" + escape(day.isoformat())
         if age > 5:
             stamp += "（資料較舊，請勿當作最新行情）"
-        change_text = (
-            "較前次交易日 " + f"{change:+.2f}" + " 點"
-            if change is not None else "前次交易日資料不足"
-        )
+        if change is not None:
+            # Never fabricate a percentage if its matching prior close is absent.
+            percent_text = f"（{percent:+.2f}%）" if percent is not None else ""
+            change_text = "較前次交易日 " + f"{change:+.2f}" + " 點" + percent_text
+        else:
+            change_text = "前次交易日資料不足"
     return (
         '<section id="vix-overview-v134" class="vix134" aria-label="VIX 波動指數觀察">'
         '<div class="vix134-top"><div><span class="vix134-kicker">美股市場溫度</span>'
@@ -107,7 +119,9 @@ def render_vix_card(observation):
         '<p class="vix134-description">衡量 S&amp;P 500 選擇權市場對未來約 30 天'
         '年化波動的預期；數字越高代表預期波動通常越大，'
         '<b>不代表必然下跌</b>。此卡顯示最近一次掃描取得的日資料，'
-        '不提供盤中即時報價，也不將 VIX 納入選股分數。</p>'
+        '不提供盤中即時報價，也不將 VIX 納入選股分數。'
+        '括號內百分比為 <b>VIX 指數本身相對前次交易日</b>的變化，'
+        '不是 S&amp;P 500 指數或股票的漲跌幅。</p>'
         '<p class="vix134-links">資料：Yahoo Finance ^VIX 歷史報價｜'
         '<a href="' + REFERENCE_LINK + '" target="_blank" rel="noopener noreferrer">'
         '查看報價日期</a> · '
