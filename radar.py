@@ -37,7 +37,8 @@ from sector_dashboard_v126 import sector_dashboard_section
 from sector_treasure_v127 import treasure_section
 from sector_diagnostics_v128 import diagnostics_section
 from history_lab_v129 import _prices, history_lab_section
-from trading_sessions import last_completed_session, recent_sessions
+from trading_sessions import last_completed_session, recent_sessions, session_after
+from twse_benchmark import supplement_0050_close
 from signal_validation_v130 import validation_section
 from world_events_v125 import official_events_section
 from site_quality import verify_site
@@ -861,6 +862,19 @@ def load_completed_quotes(scan_started):
                 frame = yf.Ticker(ticker).history(
                     interval='1d', auto_adjust=True, **quote_range(target_day, retry))
                 frame = through_session(frame, target_day)
+                prices, days = _prices(frame)
+                if (retry and market == '台股' and ticker == '0050.TW' and
+                        days and days[-1] == session_after(market, target_day, -1)
+                        and target_day not in prices):
+                    try:
+                        raw = yf.Ticker(ticker).history(
+                            interval='1d', auto_adjust=False, **quote_range(target_day, retry))
+                        raw = through_session(raw, target_day)
+                        frame = supplement_0050_close(frame, raw, days[-1], target_day)
+                        print(f'0050.TW {target_day}：採臺灣證券交易所核對後的收盤價')
+                    except Exception as exc:
+                        benchmark_errors.append(
+                            f'{ticker} TWSE 備援拒絕：{type(exc).__name__}: {str(exc)[:100]}')
                 if frame.empty or 'Close' not in frame.columns:
                     raise ValueError('無收盤價')
                 benchmark_frames[market] = frame
