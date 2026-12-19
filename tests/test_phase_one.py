@@ -213,12 +213,14 @@ class MarketGateTests(unittest.TestCase):
               patch.object(radar, 'latest_snapshot', return_value=(self.records, [], {})),
               patch.object(radar.yf, 'Ticker') as ticker,
               patch.object(radar, 'persist') as persist,
+              patch.object(radar.time, 'sleep') as sleep,
               patch.object(radar, 'render') as render,
               patch.object(radar, 'save_history') as save):
             clock.now.return_value = OBSERVED
-            ticker.return_value.history.side_effect = frames
+            ticker.return_value.history.side_effect = frames * 2
             with self.assertRaisesRegex(RuntimeError, '台股'):
                 radar.main()
+        sleep.assert_called_once_with(20)
         persist.assert_not_called()
         render.assert_not_called()
         save.assert_not_called()

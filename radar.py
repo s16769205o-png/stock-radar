@@ -13,7 +13,7 @@ import time
 import shutil
 import tempfile
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -37,7 +37,8 @@ from sector_dashboard_v126 import sector_dashboard_section
 from sector_treasure_v127 import treasure_section
 from sector_diagnostics_v128 import diagnostics_section
 from history_lab_v129 import _prices, history_lab_section
-from trading_sessions import last_completed_session, recent_sessions
+from trading_sessions import last_completed_session, recent_sessions, session_after
+from twse_benchmark import supplement_0050_close
 from signal_validation_v130 import validation_section
 from world_events_v125 import official_events_section
 from site_quality import verify_site
@@ -211,9 +212,28 @@ def calculate(data, market, code):
     }
 
 
-def get_bulk(codes):
-    return yf.download(tickers=codes,period='6mo',interval='1d',group_by='ticker',
-                       auto_adjust=True,progress=False,threads=True,timeout=25)
+def quote_range(target_day, retry=False):
+    if target_day is None:
+        return {'period': '6mo'}
+    day = date.fromisoformat(target_day)
+    # Yahoo end is exclusive. A slightly earlier start on the retry avoids
+    # yfinance's in-process cache for identical historical-range requests.
+    return {
+        'start': (day - timedelta(days=183 if retry else 182)).isoformat(),
+        'end': (day + timedelta(days=1)).isoformat(),
+    }
+
+
+def through_session(frame, target_day):
+    # Daily rows are labelled using each ticker's exchange-local date.
+    if target_day is None or frame.empty:
+        return frame
+    return frame.loc[frame.index.strftime('%Y-%m-%d') <= target_day].copy()
+
+
+def get_bulk(codes, window):
+    return yf.download(tickers=codes,interval='1d',group_by='ticker',
+                       auto_adjust=True,progress=False,threads=True,timeout=25,**window)
 
 
 def frame_for(bulk, code):
@@ -223,22 +243,25 @@ def frame_for(bulk, code):
     raise ValueError('批次資料缺少此股票')
 
 
-def latest_snapshot():
+def latest_snapshot(target_days=None, *, retry=False):
     records, errors, histories = [], [], {}
     for market,codes in UNIVERSE.items():
+        target_day = target_days[market] if target_days is not None else None
+        window = quote_range(target_day, retry)
         for start in range(0,len(codes),BATCH_SIZE):
             chunk=codes[start:start+BATCH_SIZE]
-            try: bulk=get_bulk(chunk)
+            try: bulk=get_bulk(chunk, window)
             except Exception as exc:
                 bulk=pd.DataFrame()
                 print('批次資料問題：',type(exc).__name__,str(exc)[:90])
             for code in chunk:
                 try:
                     try:
-                        frame=frame_for(bulk,code)
+                        frame=through_session(frame_for(bulk,code), target_day)
                         row=calculate(frame,market,code)
                     except (ValueError,KeyError,TypeError):
-                        frame=yf.Ticker(code).history(period='6mo',auto_adjust=True)
+                        frame=through_session(yf.Ticker(code).history(
+                            interval='1d', auto_adjust=True, **window), target_day)
                         row=calculate(frame,market,code)
                     histories[code]=frame
                     records.append(row)
@@ -799,6 +822,10 @@ def publish_verified_report(history_rows, staged_site, source_stages=()):
                     backup.unlink(missing_ok=True)
 
 
+class MarketQuotesNotReady(RuntimeError):
+    """One or both markets lack a complete verified close."""
+
+
 def require_complete_markets(records, benchmark_frames, now):
     """Reject the whole publication when either fixed research pool is incomplete."""
     issues = []
@@ -818,23 +845,57 @@ def require_complete_markets(records, benchmark_frames, now):
         elif any(day not in prices for day in recent_sessions(market, expected, TECHNICAL_WINDOW)):
             issues.append(f'{market} 基準最近 {TECHNICAL_WINDOW} 個交易日有缺漏')
     if issues:
-        raise RuntimeError('行情驗收未通過，保留既有網站及歷史：' + '；'.join(issues))
+        raise MarketQuotesNotReady('行情驗收未通過，保留既有網站及歷史：' + '；'.join(issues))
+
+
+def load_completed_quotes(scan_started):
+    target_days = {market: last_completed_session(market, scan_started)
+                   for market in UNIVERSE}
+    for retry in (False, True):
+        records, errors, histories = latest_snapshot(target_days, retry=retry)
+        for err in errors:
+            print('資料問題：', err)
+        benchmark_frames, benchmark_errors = {}, []
+        for market, (ticker, _) in BENCHMARKS.items():
+            try:
+                target_day = target_days[market]
+                frame = yf.Ticker(ticker).history(
+                    interval='1d', auto_adjust=True, **quote_range(target_day, retry))
+                frame = through_session(frame, target_day)
+                prices, days = _prices(frame)
+                if (retry and market == '台股' and ticker == '0050.TW' and
+                        days and days[-1] == session_after(market, target_day, -1)
+                        and target_day not in prices):
+                    try:
+                        raw = yf.Ticker(ticker).history(
+                            interval='1d', auto_adjust=False, **quote_range(target_day, retry))
+                        raw = through_session(raw, target_day)
+                        frame = supplement_0050_close(frame, raw, days[-1], target_day)
+                        print(f'0050.TW {target_day}：採臺灣證券交易所核對後的收盤價')
+                    except Exception as exc:
+                        benchmark_errors.append(
+                            f'{ticker} TWSE 備援拒絕：{type(exc).__name__}: {str(exc)[:100]}')
+                if frame.empty or 'Close' not in frame.columns:
+                    raise ValueError('無收盤價')
+                benchmark_frames[market] = frame
+            except Exception as exc:
+                benchmark_errors.append(f'{ticker}: {type(exc).__name__}: {str(exc)[:100]}')
+        for err in benchmark_errors:
+            print('基準下載問題：', err)
+        try:
+            require_complete_markets(records, benchmark_frames, scan_started)
+        except MarketQuotesNotReady as exc:
+            if retry:
+                raise
+            print(f'{exc}；等待 20 秒後重抓一次，收盤日期不變。')
+            time.sleep(20)
+        else:
+            return records, errors, histories, benchmark_frames, benchmark_errors
 
 
 def main():
     scan_started = datetime.now(ZoneInfo('Asia/Taipei'))
-    records,errors,histories=latest_snapshot()
-    for err in errors:print('資料問題：',err)
-    benchmark_frames={};benchmark_errors=[]
-    for market,(ticker,_) in BENCHMARKS.items():
-        try:
-            f=yf.Ticker(ticker).history(period='6mo',auto_adjust=True)
-            if f.empty or 'Close' not in f.columns:raise ValueError('無收盤價')
-            benchmark_frames[market]=f
-        except Exception as exc:
-            benchmark_errors.append(f'{ticker}: {type(exc).__name__}: {str(exc)[:100]}')
-    for err in benchmark_errors:print('基準下載問題：',err)
-    require_complete_markets(records, benchmark_frames, scan_started)
+    records, errors, histories, benchmark_frames, benchmark_errors = load_completed_quotes(scan_started)
     vix_snapshot = fetch_vix(scan_started)
     us_fundamentals = fetch_pilot(scan_started)
     sec_audit = audit_pilot(us_fundamentals, scan_started)
